@@ -84,7 +84,6 @@ class MainFrameView(MainFrame):
         self.PushStatusText(msg)
 
     def on_cut(self, event):
-
         row = self.hosts_view.GetSelectedRow()
         if not row == wx.NOT_FOUND:
             new_victim = {
@@ -92,22 +91,57 @@ class MainFrameView(MainFrame):
                 'mac': self.hosts_view.GetTextValue(row, 2),
                 'hostname': self.hosts_view.GetTextValue(row, 3)
             }
-
-            res = requests.post('http://127.0.0.1:8013/cut', json=new_victim)
-            if res.status_code == 200 and res.json()['status'] == 'success':
-                offline_icon = wx.dataview.DataViewIconText('', icon=icons.offline_24.GetIcon())
-                self.hosts_view.SetValue(offline_icon, row, 0)
-                self.set_status('{} is now offline'.format(new_victim['ip']))
-
-                if new_victim['ip'] not in self._offline_hosts:
-                    self._offline_hosts.append(new_victim['ip'])
+            self.set_status('Cutting connection for {}...'.format(new_victim['ip']))
+            Thread(target=self.t_cut, args=(new_victim, row)).start()
         else:
             self.set_status('please select a victim to cut')
 
+    def t_cut(self, new_victim, row):
+        try:
+            res = requests.post('http://127.0.0.1:8013/cut', json=new_victim, timeout=5)
+            if res.status_code == 200 and res.json().get('status') == 'success':
+                def update_ui():
+                    offline_icon = wx.dataview.DataViewIconText('', icon=icons.offline_24.GetIcon())
+                    self.hosts_view.SetValue(offline_icon, row, 0)
+                    self.set_status('{} is now offline'.format(new_victim['ip']))
+                    if new_victim['ip'] not in self._offline_hosts:
+                        self._offline_hosts.append(new_victim['ip'])
+                wx.CallAfter(update_ui)
+            else:
+                wx.CallAfter(self.set_status, 'Failed to cut host {}'.format(new_victim['ip']))
+        except Exception as e:
+            logger.error("Error in t_cut: %s", e)
+            wx.CallAfter(self.set_status, 'Error communicating with server')
+
     def on_resume(self, event):
-        self.set_status('Resuming host ...')
-        t = Thread(target=self.t_resume)
-        t.start()
+        row = self.hosts_view.GetSelectedRow()
+        if not row == wx.NOT_FOUND:
+            victim = {
+                'ip': self.hosts_view.GetTextValue(row, 1),
+                'mac': self.hosts_view.GetTextValue(row, 2),
+                'hostname': self.hosts_view.GetTextValue(row, 3)
+            }
+            self.set_status('Resuming host {}...'.format(victim['ip']))
+            Thread(target=self.t_resume, args=(victim, row)).start()
+        else:
+            self.set_status('please select a victim to resume')
+
+    def t_resume(self, victim, row):
+        try:
+            res = requests.post('http://127.0.0.1:8013/resume', json=victim, timeout=5)
+            if res.status_code == 200 and res.json().get('status') == 'success':
+                def update_ui():
+                    online_icon = wx.dataview.DataViewIconText('', icon=icons.online_24.GetIcon())
+                    self.hosts_view.SetValue(online_icon, row, 0)
+                    if victim['ip'] in self._offline_hosts:
+                        self._offline_hosts.remove(victim['ip'])
+                    self.set_status('{} is back online'.format(victim['ip']))
+                wx.CallAfter(update_ui)
+            else:
+                wx.CallAfter(self.set_status, 'Failed to resume host {}'.format(victim['ip']))
+        except Exception as e:
+            logger.error("Error in t_resume: %s", e)
+            wx.CallAfter(self.set_status, 'Error communicating with server')
 
     def trigger_thread(self):
         self.PushStatusText('Refreshing hosts list ...')
@@ -123,12 +157,28 @@ class MainFrameView(MainFrame):
         self.trigger_thread()
 
     def on_change_mac(self, event):
-        res = requests.get('http://127.0.0.1:8013/change-mac/{}'.format(self._gw['iface']))
-        if res.status_code == 200:
-            if res.json()['result']['status'] == 'success':
-                print('MAC Address changed')
-            elif  res.json()['result']['status'] == 'failed':
-                print('Couldn\'t change MAC')
+        if not self._gw.get('iface'):
+            self.set_status('No network interface available')
+            return
+        self.set_status('Changing MAC address...')
+        Thread(target=self.t_change_mac).start()
+
+    def t_change_mac(self):
+        try:
+            res = requests.get('http://127.0.0.1:8013/change-mac/{}'.format(self._gw['iface']), timeout=10)
+            if res.status_code == 200:
+                data = res.json().get('result', {})
+                if data.get('status') == 'success':
+                    new_mac = data.get('mac', '')
+                    msg = 'MAC Address changed to {}'.format(new_mac) if new_mac else 'MAC Address changed'
+                    wx.CallAfter(self.set_status, msg)
+                else:
+                    wx.CallAfter(self.set_status, "Couldn't change MAC: {}".format(data.get('msg', 'failed')))
+            else:
+                wx.CallAfter(self.set_status, "Couldn't change MAC")
+        except Exception as e:
+            logger.error("Error in t_change_mac: %s", e)
+            wx.CallAfter(self.set_status, 'Error communicating with server')
 
     def on_give_alias(self, event):
         row = self.hosts_view.GetSelectedRow()
@@ -146,27 +196,23 @@ class MainFrameView(MainFrame):
             dialog.Destroy()
 
     def t_get_hosts(self):
-        res = requests.get('http://127.0.0.1:8013/scan/{}'.format(self._my['ip']))
-        if res.status_code == 200:
-            self.live_hosts = res.json()['result']['hosts']
-            wx.CallAfter(self.fill_hosts_view, self.live_hosts)
-
-    def t_resume(self):
-        row = self.hosts_view.GetSelectedRow()
-        if not row == wx.NOT_FOUND:
-            victim = {
-                'ip': self.hosts_view.GetTextValue(row, 1),
-                'mac': self.hosts_view.GetTextValue(row, 2),
-                'hostname': self.hosts_view.GetTextValue(row, 3)
-            }
-
-            res = requests.post('http://127.0.0.1:8013/resume', json=victim)
-            if res.status_code == 200 and res.json()['status'] == 'success':
-                online_icon = wx.dataview.DataViewIconText('', icon=icons.online_24.GetIcon())
-                self.hosts_view.SetValue(online_icon, row, 0)
-                if victim['ip'] in self._offline_hosts:
-                    self._offline_hosts.remove(victim['ip'])
-                wx.CallAfter(self.set_status, '{} is back online'.format(victim['ip']))
+        if not self._my.get('ip'):
+            wx.CallAfter(self.set_status, 'Cannot scan: local IP unavailable')
+            return
+        try:
+            res = requests.get('http://127.0.0.1:8013/scan/{}'.format(self._my['ip']), timeout=15)
+            if res.status_code == 200:
+                result = res.json().get('result', {})
+                if result.get('status') == 'success':
+                    self.live_hosts = result.get('hosts', [])
+                    wx.CallAfter(self.fill_hosts_view, self.live_hosts)
+                else:
+                    wx.CallAfter(self.set_status, 'Scan error: {}'.format(result.get('msg', 'unknown error')))
+            else:
+                wx.CallAfter(self.set_status, 'Server responded with status {}'.format(res.status_code))
+        except Exception as e:
+            logger.error("Error in t_get_hosts: %s", e)
+            wx.CallAfter(self.set_status, 'Scan failed (server unreachable)')
 
     def fill_hosts_view(self, live_hosts):
         self.hosts_view.DeleteAllItems()
@@ -245,8 +291,7 @@ class MainFrameView(MainFrame):
 
     def unprotect(self):
         """
-        Disable Protection MoModuleNotFoundError: No module named 'icons'
-de
+        Disable Protection Mode
         """
         try:
             res = requests.get('http://127.0.0.1:8013/unprotect')
