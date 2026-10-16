@@ -201,5 +201,39 @@ def scan_network(target_cidr: str, timeout: int = 2) -> Dict[str, Any]:
         }
 
     except Exception as e:
+        err_msg = str(e)
+        if "Operation not permitted" in err_msg or "Permission denied" in err_msg or isinstance(e, PermissionError):
+            logger.warning("Raw ARP socket not permitted (daemon running as non-root). Falling back to kernel ARP cache.")
+            arp_cache = get_kernel_arp_cache()
+            for ip, mac in arp_cache.items():
+                try:
+                    if ipaddress.IPv4Address(ip) in network and ip not in seen_ips:
+                        seen_ips.add(ip)
+                        hosts.append({
+                            "ip": ip,
+                            "mac": mac,
+                            "hostname": resolve_hostname(ip, timeout_sec=0.5),
+                            "status": "online",
+                            "confidence": "medium (kernel cache)",
+                            "last_seen": scan_timestamp,
+                        })
+                except ValueError:
+                    continue
+
+            hosts.sort(key=lambda h: ipaddress.IPv4Address(h["ip"]))
+            if hosts:
+                return {
+                    "status": "success",
+                    "network": str(network),
+                    "hosts_count": len(hosts),
+                    "scan_time": scan_timestamp,
+                    "hosts": hosts,
+                    "notice": "Active raw ARP scan requires root (sudo python3 server/tuxcutd.py). Showing hosts from kernel ARP cache."
+                }
+            return {
+                "status": "error",
+                "msg": "Active ARP packet scanning requires root privileges. Please start the daemon as root: 'sudo python3 server/tuxcutd.py' (or 'sudo systemctl start tuxcutd')."
+            }
+
         logger.error("Network scan error on %s: %s", target_cidr, e, exc_info=True)
         return {"status": "error", "msg": f"ARP scan execution failed: {str(e)}"}
