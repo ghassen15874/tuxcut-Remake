@@ -20,7 +20,7 @@ class PeriodicTaskWorker:
     """
 
     def __init__(self, interval_seconds: float, task_func: Callable[[], Any], name: str = "tuxcut-worker"):
-        self.interval = max(0.1, float(interval_seconds))
+        self.interval = max(0.01, float(interval_seconds))
         self.task_func = task_func
         self.name = name
         self._stop_event = threading.Event()

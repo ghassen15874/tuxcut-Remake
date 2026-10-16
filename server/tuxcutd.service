@@ -1,12 +1,19 @@
 [Unit]
-Description=TuxCut server
-After=network.target
+Description=TuxCut Protection and LAN Management Daemon
+After=network.target network-online.target
+Wants=network-online.target
 
 [Service]
+Type=simple
 User=root
 Group=root
 WorkingDirectory=/opt/tuxcut
 ExecStart=/opt/tuxcut/tuxcutd
+ExecStopPost=/opt/tuxcut/tuxcutd --recover
+Restart=on-failure
+RestartSec=5s
+KillMode=mixed
+TimeoutStopSec=10
 
 [Install]
 WantedBy=multi-user.target

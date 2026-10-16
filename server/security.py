@@ -75,7 +75,7 @@ def is_valid_iface(iface: Any, check_system: bool = True, allow_loopback: bool =
 
 def is_valid_cidr(cidr: Any) -> bool:
     """Validate that the given string is a valid IPv4 network CIDR (e.g. 192.168.1.0/24)."""
-    if not isinstance(cidr, str):
+    if not isinstance(cidr, str) or "/" not in cidr:
         return False
     try:
         ipaddress.IPv4Network(cidr.strip(), strict=False)

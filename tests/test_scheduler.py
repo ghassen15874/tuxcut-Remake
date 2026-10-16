@@ -20,14 +20,14 @@ def test_worker_lifecycle():
     def increment():
         counter["count"] += 1
 
-    worker = PeriodicTaskWorker(interval_seconds=0.05, task_func=increment, name="test-worker")
+    worker = PeriodicTaskWorker(interval_seconds=0.02, task_func=increment, name="test-worker")
     assert worker.is_running is False
 
     worker.start()
     assert worker.is_running is True
 
-    # Let it run for 3-4 ticks
-    time.sleep(0.2)
+    # Let it run for multiple ticks
+    time.sleep(0.15)
 
     stopped = worker.stop(timeout=1.0)
     assert stopped is True
@@ -43,10 +43,10 @@ def test_worker_exception_containment():
         runs["count"] += 1
         raise RuntimeError("Simulated transient error")
 
-    worker = PeriodicTaskWorker(interval_seconds=0.05, task_func=failing_task, name="fail-worker")
+    worker = PeriodicTaskWorker(interval_seconds=0.02, task_func=failing_task, name="fail-worker")
     worker.start()
 
-    time.sleep(0.18)
+    time.sleep(0.15)
 
     assert worker.is_running is True
     worker.stop()

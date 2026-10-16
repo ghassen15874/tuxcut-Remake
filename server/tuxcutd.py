@@ -62,11 +62,15 @@ def attack_victims() -> None:
             logger.error("Error spoofing victim %s: %s", victim.get("ip"), e)
 
 
+DAEMON_ACTIVE = False
 scheduler = PeriodicTaskWorker(interval_seconds=1.0, task_func=attack_victims, name="arp-spoof-worker")
 
 
 def on_server_exit() -> None:
     """Deterministic, idempotent shutdown handler."""
+    global DAEMON_ACTIVE
+    if not DAEMON_ACTIVE:
+        return
     logger.info("TuxCut daemon shutting down...")
     scheduler.stop(timeout=2.0)
 
@@ -450,6 +454,7 @@ def main():
     AUTH_TOKEN = get_or_create_auth_token(args.token)
     logger.info("TuxCut daemon starting on %s:%d", args.host, args.port)
 
+    DAEMON_ACTIVE = True
     # Start periodic ARP spoof worker
     scheduler.start()
 

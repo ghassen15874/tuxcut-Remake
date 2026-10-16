@@ -1,20 +1,13 @@
+# Core TuxCut Dependencies
+bottle>=0.12.25
+scapy>=2.5.0
+netifaces>=0.10.9
+requests>=2.28.0
+setproctitle>=1.2.0
 
-altgraph==0.14
-appdirs==1.4.3
-APScheduler==3.5.1
-bottle==0.12.13
-future==0.16.0
-macholib==1.8
-netifaces==0.10.5
-packaging==16.8
-pefile==2017.9.3
-PyInstaller==3.3.1
-pylint==2.1.0
-pyparsing==2.2.0
-pytz==2017.2
-requests==2.13.0
-scapy-python3==0.25
-setproctitle==1.1.10
-six==1.10.0
-tzlocal==1.4
-wxPython==4.0.3
+# Optional GUI & Scheduling
+wxPython>=4.1.0; sys_platform == 'linux'
+APScheduler>=3.9.0
+
+# Development & Testing
+pytest>=7.0.0
