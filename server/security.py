@@ -29,6 +29,20 @@ ALLOWED_HOSTS = {
     "localhost",
 }
 
+ALLOWED_ORIGINS = {
+    "null",
+    "http://127.0.0.1:8013",
+    "http://localhost:8013",
+}
+
+
+def register_allowed_port(port: int) -> None:
+    """Register a custom localhost port for Host and Origin validation."""
+    ALLOWED_HOSTS.add(f"127.0.0.1:{port}")
+    ALLOWED_HOSTS.add(f"localhost:{port}")
+    ALLOWED_ORIGINS.add(f"http://127.0.0.1:{port}")
+    ALLOWED_ORIGINS.add(f"http://localhost:{port}")
+
 DEFAULT_TOKEN_DIRS = [
     Path("/run/tuxcut"),
     Path("/var/run/tuxcut"),
@@ -109,21 +123,26 @@ def get_token_path(custom_path: Optional[str] = None) -> Path:
     return user_dir / "auth_token"
 
 
-def get_or_create_auth_token(token_path: Optional[str] = None) -> str:
+def get_or_create_auth_token(token_path: Optional[str] = None, group_name: str = "tuxcut") -> str:
     """
     Read or generate a 32-byte (64 hex characters) cryptographic secret token.
-    Enforces 0600 (read/write only by owner) filesystem permissions.
+    Enforces 0600 (or 0640 root:<group_name> for default system run dir) permissions.
     """
     # Check environment variable first
     env_token = os.environ.get("TUXCUT_AUTH_TOKEN")
     if env_token and len(env_token.strip()) >= 32:
         return env_token.strip()
 
+    # If a raw token string (not a file path) was passed explicitly
+    if token_path and "/" not in token_path and "\\" not in token_path and not Path(token_path).exists() and len(token_path.strip()) >= 32:
+        return token_path.strip()
+
     target_path = get_token_path(token_path)
     if target_path.exists():
         try:
             token = target_path.read_text(encoding="utf-8").strip()
             if len(token) >= 32:
+                _apply_system_token_group(target_path, token_path, group_name)
                 return token
         except Exception as e:
             logger.warning("Failed to read existing token from %s: %s", target_path, e)
@@ -137,6 +156,7 @@ def get_or_create_auth_token(token_path: Optional[str] = None) -> str:
         with open(fd, "w", encoding="utf-8") as f:
             f.write(new_token + "\n")
         logger.info("Generated new auth token at %s", target_path)
+        _apply_system_token_group(target_path, token_path, group_name)
 
         # If running as root and an SUDO_USER exists, also mirror to user home
         sudo_user = os.environ.get("SUDO_USER")
@@ -161,6 +181,29 @@ def get_or_create_auth_token(token_path: Optional[str] = None) -> str:
     return new_token
 
 
+def _apply_system_token_group(target_path: Path, explicit_custom_path: Optional[str], group_name: str) -> None:
+    """
+    When running as root with the default /run/tuxcut/auth_token path and the
+    dedicated system group exists, grant read-only group access (0640 root:<group>)
+    so unprivileged local GUI/CLI users in that group can authenticate to systemd tuxcutd.
+    """
+    if explicit_custom_path is not None or os.geteuid() != 0:
+        return
+    if target_path.parent != Path("/run/tuxcut"):
+        return
+    try:
+        import grp
+        gr = grp.getgrnam(group_name)
+        os.chown(target_path.parent, 0, gr.gr_gid)
+        os.chmod(target_path.parent, 0o750)
+        os.chown(target_path, 0, gr.gr_gid)
+        os.chmod(target_path, 0o640)
+    except KeyError:
+        pass
+    except Exception as e:
+        logger.debug("Could not apply group '%s' to %s: %s", group_name, target_path, e)
+
+
 def read_client_auth_token() -> Optional[str]:
     """
     Client-side token discovery: searches standard locations for the daemon's auth token.
@@ -172,19 +215,19 @@ def read_client_auth_token() -> Optional[str]:
 
     # 2. Candidate paths
     candidate_paths = [
-        Path(os.path.expanduser("~/.tuxcut/auth_token")),
         Path("/run/tuxcut/auth_token"),
         Path("/var/run/tuxcut/auth_token"),
+        Path(os.path.expanduser("~/.tuxcut/auth_token")),
     ]
 
     for p in candidate_paths:
-        if p.exists():
-            try:
+        try:
+            if p.exists():
                 token = p.read_text(encoding="utf-8").strip()
                 if token:
                     return token
-            except Exception:
-                continue
+        except Exception:
+            continue
 
     return None
 
@@ -219,7 +262,7 @@ def verify_request_origin(origin_header: Optional[str]) -> bool:
         return True
     origin = origin_header.strip().lower()
     # Only allow localhost/null origins
-    return origin in ("null", "http://127.0.0.1:8013", "http://localhost:8013")
+    return origin in ALLOWED_ORIGINS
 
 
 def safe_subprocess_run(cmd_args: List[str], timeout: int = 5, check: bool = False, **kwargs) -> sp.CompletedProcess:

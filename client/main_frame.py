@@ -6,9 +6,9 @@ host inventory display, Bandwidth Management (Wondershaper / tc), ARP defense, a
 
 import os
 import sys
+import json
 import logging
 from pathlib import Path
-import shelve
 from threading import Thread
 import wx
 import wx.adv
@@ -37,6 +37,51 @@ except Exception:
     pass
 
 
+class AliasStore:
+    """JSON-backed MAC-to-alias store that avoids Python dbm/gdbm version mismatches."""
+
+    def __init__(self, json_path: str, legacy_shelve_path: str = ""):
+        self.json_path = Path(json_path)
+        self._data = {}
+        self._load(legacy_shelve_path)
+
+    def _load(self, legacy_shelve_path: str) -> None:
+        if self.json_path.exists():
+            try:
+                loaded = json.loads(self.json_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    self._data = loaded
+                return
+            except Exception as e:
+                logger.warning("Failed reading aliases file %s: %s", self.json_path, e)
+
+        # Best-effort one-time migration from legacy shelve db if supported by current Python
+        if legacy_shelve_path:
+            try:
+                import shelve
+                with shelve.open(legacy_shelve_path, flag="r") as legacy:
+                    self._data = dict(legacy)
+                self.sync()
+            except Exception:
+                pass
+
+    def get(self, key: str, default: str = "") -> str:
+        return self._data.get(key, default)
+
+    def __setitem__(self, key: str, value: str) -> None:
+        self._data[key] = value
+
+    def sync(self) -> None:
+        try:
+            self.json_path.parent.mkdir(parents=True, exist_ok=True)
+            self.json_path.write_text(json.dumps(self._data, indent=2), encoding="utf-8")
+        except Exception as e:
+            logger.warning("Failed saving aliases to %s: %s", self.json_path, e)
+
+    def close(self) -> None:
+        self.sync()
+
+
 class MainFrameView(MainFrame):
     def __init__(self, parent):
         super(MainFrameView, self).__init__(parent)
@@ -50,35 +95,59 @@ class MainFrameView(MainFrame):
         except Exception:
             pass
 
-        self.aliases = shelve.open(os.path.join(APP_DIR, "aliases.db"))
+        self.aliases = AliasStore(
+            os.path.join(APP_DIR, "aliases.json"),
+            legacy_shelve_path=os.path.join(APP_DIR, "aliases.db"),
+        )
 
         self._gw = dict()
         self._my = dict()
         self.live_hosts = list()
         self._offline_hosts = list()
+        self._init_ok = False
+        self._closing = False
+
+        self.Bind(wx.EVT_CLOSE, self.on_close)
 
         # Check tuxcut server
         if not self.is_server():
             self.show_dialog(
                 "error",
                 "TuxCut Server stopped",
-                'TuxCut daemon is not running.\nUse "sudo python3 server/tuxcutd.py" or "systemctl start tuxcutd" then restart the application.'
+                'TuxCut daemon is not running.\nUse "sudo systemctl start tuxcutd" or "sudo python3 server/tuxcutd.py" then restart the application.'
             )
             self.Close()
-        else:
-            self.get_gw()
-            iface = self._gw.get("iface", "")
-            if iface:
-                self.get_my(iface)
+            return
 
-            # setup host_view columns
-            self.hosts_view.AppendIconTextColumn("", width=30)
-            self.hosts_view.AppendTextColumn("IP Address", width=140)
-            self.hosts_view.AppendTextColumn("MAC Address", width=150)
-            self.hosts_view.AppendTextColumn("Hostname", width=190)
-            self.hosts_view.AppendTextColumn("Alias", width=120)
+        if not self.get_gw():
+            self.Close()
+            return
 
-            self.trigger_thread()
+        iface = self._gw.get("iface", "")
+        if iface and not self.get_my(iface):
+            self.Close()
+            return
+
+        # Sync protection and active victims state with daemon
+        try:
+            status_data = self.api.get_status()
+            if status_data.get("status") == "success":
+                self.cb_protection.SetValue(bool(status_data.get("protection_active", False)))
+            victims_data = self.api.list_victims()
+            if victims_data.get("status") == "success":
+                self._offline_hosts = [v.get("ip") for v in victims_data.get("victims", []) if v.get("ip")]
+        except Exception as e:
+            logger.debug("Could not sync initial daemon state: %s", e)
+
+        # setup host_view columns
+        self.hosts_view.AppendIconTextColumn("", width=30)
+        self.hosts_view.AppendTextColumn("IP Address", width=140)
+        self.hosts_view.AppendTextColumn("MAC Address", width=150)
+        self.hosts_view.AppendTextColumn("Hostname", width=190)
+        self.hosts_view.AppendTextColumn("Alias", width=120)
+
+        self._init_ok = True
+        self.trigger_thread()
 
     def setup_toolbar(self):
         tbtn_refresh = self.toolbar.AddTool(-1, "Refresh", icons.refresh_32.GetBitmap(), shortHelp="Refresh hosts list")
@@ -145,6 +214,17 @@ class MainFrameView(MainFrame):
 
             Thread(target=_do_recover, daemon=True).start()
 
+    def _make_status_icon(self, online: bool) -> wx.dataview.DataViewIconText:
+        """Build a DataViewIconText compatible with wxPython 4.1 and 4.2+."""
+        img = icons.online_24 if online else icons.offline_24
+        return wx.dataview.DataViewIconText("", img.GetBitmap())
+
+    def _find_row_by_ip(self, ip: str) -> int:
+        for idx in range(self.hosts_view.GetItemCount()):
+            if self.hosts_view.GetTextValue(idx, 1) == ip:
+                return idx
+        return wx.NOT_FOUND
+
     def on_cut(self, event):
         row = self.hosts_view.GetSelectedRow()
         if not row == wx.NOT_FOUND:
@@ -163,14 +243,15 @@ class MainFrameView(MainFrame):
             res = self.api.cut_victim(new_victim)
             if res.get("status") == "success":
                 def update_ui():
-                    offline_icon = wx.dataview.DataViewIconText("", icon=icons.offline_24.GetIcon())
-                    self.hosts_view.SetValue(offline_icon, row, 0)
+                    target_row = self._find_row_by_ip(new_victim["ip"])
+                    if target_row != wx.NOT_FOUND:
+                        self.hosts_view.SetValue(self._make_status_icon(False), target_row, 0)
                     self.set_status(f"{new_victim['ip']} is now cut (offline)")
                     if new_victim["ip"] not in self._offline_hosts:
                         self._offline_hosts.append(new_victim["ip"])
                 wx.CallAfter(update_ui)
             else:
-                wx.CallAfter(self.set_status, f"Failed to cut host {new_victim['ip']}")
+                wx.CallAfter(self.set_status, f"Failed to cut host {new_victim['ip']}: {res.get('msg', '')}")
         except Exception as e:
             logger.error("Error in t_cut: %s", e)
             wx.CallAfter(self.set_status, "Error communicating with daemon")
@@ -193,14 +274,15 @@ class MainFrameView(MainFrame):
             res = self.api.resume_victim(victim)
             if res.get("status") == "success":
                 def update_ui():
-                    online_icon = wx.dataview.DataViewIconText("", icon=icons.online_24.GetIcon())
-                    self.hosts_view.SetValue(online_icon, row, 0)
+                    target_row = self._find_row_by_ip(victim["ip"])
+                    if target_row != wx.NOT_FOUND:
+                        self.hosts_view.SetValue(self._make_status_icon(True), target_row, 0)
                     if victim["ip"] in self._offline_hosts:
                         self._offline_hosts.remove(victim["ip"])
                     self.set_status(f"{victim['ip']} is back online")
                 wx.CallAfter(update_ui)
             else:
-                wx.CallAfter(self.set_status, f"Failed to resume host {victim['ip']}")
+                wx.CallAfter(self.set_status, f"Failed to resume host {victim['ip']}: {res.get('msg', '')}")
         except Exception as e:
             logger.error("Error in t_resume: %s", e)
             wx.CallAfter(self.set_status, "Error communicating with daemon")
@@ -209,12 +291,21 @@ class MainFrameView(MainFrame):
         self.PushStatusText("Refreshing hosts list...")
         Thread(target=self.t_get_hosts, daemon=True).start()
 
+    def on_close(self, event):
+        if not self._closing:
+            self._closing = True
+            try:
+                if self._init_ok and self.cb_protection.GetValue():
+                    self.api.disable_protection()
+            except Exception:
+                pass
+            try:
+                self.aliases.close()
+            except Exception:
+                pass
+        self.Destroy()
+
     def on_exit(self, event):
-        try:
-            self.unprotect()
-            self.aliases.close()
-        except Exception:
-            pass
         self.Close()
 
     def on_refresh(self, event):
@@ -258,7 +349,8 @@ class MainFrameView(MainFrame):
             if dialog.ShowModal() == wx.ID_OK:
                 alias = dialog.GetValue()
                 self.aliases[mac] = alias
-                self.trigger_thread()
+                self.aliases.sync()
+                self.fill_hosts_view(self.live_hosts)
             dialog.Destroy()
 
     def t_get_hosts(self):
@@ -281,10 +373,7 @@ class MainFrameView(MainFrame):
     def fill_hosts_view(self, live_hosts):
         self.hosts_view.DeleteAllItems()
         for host in live_hosts:
-            if host["ip"] not in self._offline_hosts:
-                host_icon = wx.dataview.DataViewIconText("", icon=icons.online_24.GetIcon())
-            else:
-                host_icon = wx.dataview.DataViewIconText("", icon=icons.offline_24.GetIcon())
+            host_icon = self._make_status_icon(host["ip"] not in self._offline_hosts)
             try:
                 alias = self.aliases.get(host["mac"], "")
             except Exception:
@@ -302,27 +391,33 @@ class MainFrameView(MainFrame):
     def is_server(self) -> bool:
         return self.api.is_server_running()
 
-    def get_gw(self):
+    def get_gw(self) -> bool:
         try:
             res = self.api.get_gateway()
             if res.get("status") == "success":
                 self._gw = res.get("gw", {})
+                return True
             else:
                 self.show_dialog("error", "Error", res.get("msg", "Failed to retrieve gateway"))
-                self.Close()
+                return False
         except Exception as e:
             logger.error("Error in get_gw: %s", e)
+            self.show_dialog("error", "Error", f"Failed to retrieve gateway: {e}")
+            return False
 
-    def get_my(self, iface: str):
+    def get_my(self, iface: str) -> bool:
         try:
             res = self.api.get_my_interface(iface)
             if res.get("status") == "success":
                 self._my = res.get("my", {})
+                return True
             else:
                 self.show_dialog("error", "Error", res.get("msg", "Failed to retrieve interface info"))
-                self.Close()
+                return False
         except Exception as e:
             logger.error("Error in get_my: %s", e)
+            self.show_dialog("error", "Error", f"Failed to retrieve interface info: {e}")
+            return False
 
     def toggle_protection(self, event):
         if self.cb_protection.GetValue():
@@ -341,7 +436,7 @@ class MainFrameView(MainFrame):
 
         def _do_protect():
             try:
-                res = self.api.enable_protection(gw_ip, gw_mac)
+                res = self.api.enable_protection(gw_ip, gw_mac, iface=self._gw.get("iface"))
                 if res.get("status") == "success":
                     wx.CallAfter(self.set_status, "Scoped ARP Protection Enabled")
                 else:

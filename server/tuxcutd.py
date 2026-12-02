@@ -27,13 +27,17 @@ except ImportError:
 from security import (
     get_or_create_auth_token, verify_auth_token,
     verify_request_host, verify_request_origin,
+    register_allowed_port,
     is_valid_ip, is_valid_mac, is_valid_iface, is_valid_cidr,
     safe_subprocess_run
 )
 from state_manager import NetworkStateManager, CHAIN_NAME
 from traffic_shaper import TrafficShaper
 from scheduler import PeriodicTaskWorker
-from network_discovery import get_default_gateway, scan_network, get_interface_network
+from network_discovery import (
+    get_default_gateway, scan_network, get_interface_network,
+    get_kernel_arp_cache, list_network_interfaces
+)
 from utils import logger, get_my, generate_mac, arp_spoof, arp_unspoof, disable_ip_forward, enable_ip_forward
 
 app = Bottle()
@@ -71,6 +75,7 @@ def on_server_exit() -> None:
     global DAEMON_ACTIVE
     if not DAEMON_ACTIVE:
         return
+    DAEMON_ACTIVE = False
     logger.info("TuxCut daemon shutting down...")
     scheduler.stop(timeout=2.0)
 
@@ -157,6 +162,31 @@ def server_status():
     })
 
 
+def get_json_body() -> Dict[str, Any]:
+    """Safely parse JSON request body without raising unhandled exceptions."""
+    try:
+        data = request.json
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+@app.route("/interfaces")
+def api_list_interfaces():
+    check_authorization()
+    response.headers["Content-Type"] = "application/json"
+    return json.dumps({"status": "success", "interfaces": list_network_interfaces()})
+
+
+@app.route("/victims")
+def api_list_victims():
+    check_authorization()
+    response.headers["Content-Type"] = "application/json"
+    with victims_lock:
+        current = [dict(v) for v in victims]
+    return json.dumps({"status": "success", "victims": current})
+
+
 @app.route("/gw")
 def api_get_gw():
     check_authorization()
@@ -209,9 +239,10 @@ def api_enable_protection():
     response.headers["Content-Type"] = "application/json"
 
     # Support form-encoded or JSON payload
-    data = request.json or request.forms
+    data = get_json_body() or request.forms
     gw_ip = data.get("ip")
     gw_mac = data.get("mac")
+    gw_iface = data.get("iface") or get_default_gateway().get("iface")
 
     if not is_valid_ip(gw_ip) or not is_valid_mac(gw_mac):
         return json.dumps({"status": "error", "msg": "Invalid gateway IP or MAC address"})
@@ -227,15 +258,23 @@ def api_enable_protection():
         safe_subprocess_run(["arptables", "-A", CHAIN_NAME, "-j", "DROP"], check=True)
 
         # Hook custom chain into INPUT and OUTPUT (idempotent)
-        safe_subprocess_run(["arptables", "-D", "INPUT", "-j", CHAIN_NAME])
-        safe_subprocess_run(["arptables", "-D", "OUTPUT", "-j", CHAIN_NAME])
+        for chain in ("INPUT", "OUTPUT"):
+            for _ in range(10):
+                r = safe_subprocess_run(["arptables", "-D", chain, "-j", CHAIN_NAME])
+                if r.returncode != 0:
+                    break
         safe_subprocess_run(["arptables", "-I", "INPUT", "1", "-j", CHAIN_NAME], check=True)
         safe_subprocess_run(["arptables", "-I", "OUTPUT", "1", "-j", CHAIN_NAME], check=True)
 
-        # Static ARP entry
-        safe_subprocess_run(["arp", "-s", gw_ip, gw_mac], check=True)
+        # Static ARP entry via iproute2 (preferred) or arp fallback
+        neigh_ok = False
+        if gw_iface and is_valid_iface(gw_iface):
+            res = safe_subprocess_run(["ip", "neigh", "replace", gw_ip, "lladdr", gw_mac, "dev", gw_iface, "nud", "permanent"])
+            neigh_ok = res.returncode == 0
+        if not neigh_ok:
+            safe_subprocess_run(["arp", "-s", gw_ip, gw_mac], check=True)
 
-        state_mgr.record_protection_enabled(gw_ip, gw_mac)
+        state_mgr.record_protection_enabled(gw_ip, gw_mac, gw_iface=gw_iface)
         logger.info("Scoped ARP protection enabled for gateway %s (%s)", gw_ip, gw_mac)
         return json.dumps({"status": "success", "msg": "Scoped ARP Protection Enabled"})
 
@@ -258,9 +297,16 @@ def api_add_victim():
     check_authorization()
     response.headers["Content-Type"] = "application/json"
 
-    victim = request.json
-    if not isinstance(victim, dict) or not is_valid_ip(victim.get("ip")) or not is_valid_mac(victim.get("mac")):
+    victim = get_json_body()
+    if not victim or not is_valid_ip(victim.get("ip")) or not is_valid_mac(victim.get("mac")):
         return json.dumps({"status": "error", "msg": "Invalid victim specification"})
+
+    # Prevent cutting this workstation's own IP address
+    gw = get_default_gateway()
+    if gw.get("iface"):
+        my_info = get_my(gw["iface"])
+        if my_info.get("ip") == victim.get("ip"):
+            return json.dumps({"status": "error", "msg": "Refusing to cut this workstation's own IP address"})
 
     state_mgr.record_original_ip_forward()
     state_mgr.add_victim(victim)
@@ -278,17 +324,37 @@ def api_resume_victim():
     check_authorization()
     response.headers["Content-Type"] = "application/json"
 
-    victim = request.json
-    if not isinstance(victim, dict) or not is_valid_ip(victim.get("ip")):
+    victim = get_json_body()
+    if not victim or not is_valid_ip(victim.get("ip")):
         return json.dumps({"status": "error", "msg": "Invalid victim specification"})
 
     ip = victim.get("ip")
+    stored_victim = None
     with victims_lock:
+        for v in victims:
+            if v.get("ip") == ip:
+                stored_victim = dict(v)
+                break
         victims[:] = [v for v in victims if v.get("ip") != ip]
         remaining = len(victims)
 
+    if not stored_victim:
+        for v in state_mgr.state.get("active_victims", []):
+            if v.get("ip") == ip:
+                stored_victim = dict(v)
+                break
+
+    unspoof_target = dict(victim)
+    if not is_valid_mac(unspoof_target.get("mac")):
+        if stored_victim and is_valid_mac(stored_victim.get("mac")):
+            unspoof_target["mac"] = stored_victim["mac"]
+        else:
+            arp_mac = get_kernel_arp_cache().get(ip)
+            if arp_mac:
+                unspoof_target["mac"] = arp_mac
+
     state_mgr.remove_victim(ip)
-    arp_unspoof(victim)
+    arp_unspoof(unspoof_target)
 
     # If no more victims, restore original IP forwarding
     if remaining == 0:
@@ -352,7 +418,7 @@ def api_traffic_apply():
     check_authorization()
     response.headers["Content-Type"] = "application/json"
 
-    payload = request.json or {}
+    payload = get_json_body()
     iface = payload.get("interface")
     dl = payload.get("download_kbps")
     ul = payload.get("upload_kbps")
@@ -369,7 +435,7 @@ def api_traffic_clear():
     check_authorization()
     response.headers["Content-Type"] = "application/json"
 
-    payload = request.json or {}
+    payload = get_json_body()
     iface = payload.get("interface")
     res = traffic_shaper.clear_shaping(iface)
     if res.get("status") == "success":
@@ -406,6 +472,7 @@ def parse_args():
     parser.add_argument("--status", action="store_true", help="Print running daemon / state diagnostics and exit")
     parser.add_argument("--recover", action="store_true", help="Idempotently restore all system settings and exit")
     parser.add_argument("--check", action="store_true", help="Run system environment and dependency checks and exit")
+    parser.add_argument("--version", action="version", version="tuxcutd 6.1-upgraded")
     return parser.parse_args()
 
 
@@ -416,7 +483,7 @@ def run_diagnostics_check() -> int:
     euid = os.geteuid()
     print(f"[*] Privilege: {'root (UID 0)' if euid == 0 else f'Non-root (UID {euid}) - Note: daemon requires root for raw sockets & firewall'}")
 
-    tools = ["ip", "arptables", "tc", "wondershaper", "nslookup"]
+    tools = ["ip", "arptables", "tc", "wondershaper", "arp", "nslookup"]
     for t in tools:
         path = safe_subprocess_run(["which", t])
         found = path.stdout.strip() if path.returncode == 0 else "Not found"
@@ -434,7 +501,7 @@ def run_diagnostics_check() -> int:
 
 
 def main():
-    global AUTH_TOKEN
+    global AUTH_TOKEN, DAEMON_ACTIVE
     args = parse_args()
 
     if args.check:
@@ -451,6 +518,12 @@ def main():
         print(json.dumps(state_mgr.get_diagnostics(), indent=2))
         sys.exit(0)
 
+    # Clean up stale state left behind by an unclean crash before starting fresh
+    if state_mgr.has_dirty_state():
+        logger.warning("Detected stale TuxCut state from previous unclean shutdown; recovering...")
+        state_mgr.restore_all()
+
+    register_allowed_port(args.port)
     AUTH_TOKEN = get_or_create_auth_token(args.token)
     logger.info("TuxCut daemon starting on %s:%d", args.host, args.port)
 

@@ -44,11 +44,22 @@ class NetworkStateManager:
             "protection_active": False,
             "protection_gw_ip": None,
             "protection_gw_mac": None,
+            "protection_gw_iface": None,
             "original_macs": {},         # {iface: original_mac}
             "managed_tc_interfaces": [], # [iface1, iface2]
             "active_victims": [],        # [{'ip': ..., 'mac': ...}]
         }
         self.load_state()
+
+    def has_dirty_state(self) -> bool:
+        """Return True if any managed network modifications are currently recorded."""
+        return bool(
+            self.state.get("original_ip_forward") is not None
+            or self.state.get("protection_active")
+            or self.state.get("original_macs")
+            or self.state.get("managed_tc_interfaces")
+            or self.state.get("active_victims")
+        )
 
     def load_state(self) -> None:
         """Load state from disk if present."""
@@ -102,11 +113,12 @@ class NetworkStateManager:
             self.state["managed_tc_interfaces"].remove(iface)
             self.save_state()
 
-    def record_protection_enabled(self, gw_ip: str, gw_mac: str) -> None:
+    def record_protection_enabled(self, gw_ip: str, gw_mac: str, gw_iface: Optional[str] = None) -> None:
         """Record active protection settings."""
         self.state["protection_active"] = True
         self.state["protection_gw_ip"] = gw_ip
         self.state["protection_gw_mac"] = gw_mac
+        self.state["protection_gw_iface"] = gw_iface
         self.save_state()
 
     def record_protection_disabled(self) -> None:
@@ -114,6 +126,7 @@ class NetworkStateManager:
         self.state["protection_active"] = False
         self.state["protection_gw_ip"] = None
         self.state["protection_gw_mac"] = None
+        self.state["protection_gw_iface"] = None
         self.save_state()
 
     def add_victim(self, victim: Dict[str, Any]) -> None:
@@ -151,9 +164,12 @@ class NetworkStateManager:
         """
         actions = []
         try:
-            # 1. Remove jumps to TUXCUT_FILTER from INPUT and OUTPUT
-            sp.run(["arptables", "-D", "INPUT", "-j", CHAIN_NAME], capture_output=True)
-            sp.run(["arptables", "-D", "OUTPUT", "-j", CHAIN_NAME], capture_output=True)
+            # 1. Remove all jumps to TUXCUT_FILTER from INPUT and OUTPUT
+            for chain in ("INPUT", "OUTPUT"):
+                for _ in range(10):
+                    r = sp.run(["arptables", "-D", chain, "-j", CHAIN_NAME], capture_output=True)
+                    if r.returncode != 0:
+                        break
             actions.append("Removed jumps to " + CHAIN_NAME)
 
             # 2. Flush and delete the custom chain
@@ -161,9 +177,12 @@ class NetworkStateManager:
             sp.run(["arptables", "-X", CHAIN_NAME], capture_output=True)
             actions.append("Flushed and deleted chain " + CHAIN_NAME)
 
-            # 3. Clean up static ARP entry if gateway was recorded
+            # 3. Clean up static ARP / neighbor entry if gateway was recorded
             gw_ip = self.state.get("protection_gw_ip")
+            gw_iface = self.state.get("protection_gw_iface")
             if gw_ip:
+                if gw_iface:
+                    sp.run(["ip", "neigh", "del", gw_ip, "dev", gw_iface], capture_output=True)
                 sp.run(["arp", "-d", gw_ip], capture_output=True)
                 actions.append(f"Cleared static ARP entry for {gw_ip}")
 

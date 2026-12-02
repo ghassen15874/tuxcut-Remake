@@ -48,7 +48,11 @@ def interactive_menu(client: TuxCutApiClient):
         print(" [0] Exit")
         print("=" * 50)
 
-        choice = input("Select an option [0-8]: ").strip()
+        try:
+            choice = input("Select an option [0-8]: ").strip()
+        except (KeyboardInterrupt, EOFError):
+            print("\nExiting TuxCut CLI.")
+            break
         if choice == "0":
             print("Exiting TuxCut CLI.")
             break
@@ -56,6 +60,9 @@ def interactive_menu(client: TuxCutApiClient):
         elif choice == "1":
             print("[*] Deriving local network and scanning...")
             gw_res = client.get_gateway()
+            if gw_res.get("status") != "success":
+                print(f"[-] {gw_res.get('msg', 'Could not determine gateway or local network.')}")
+                continue
             gw = gw_res.get("gw", {})
             target = gw.get("network_cidr") or gw.get("ip")
             if not target:
@@ -64,17 +71,22 @@ def interactive_menu(client: TuxCutApiClient):
             scan_res = client.scan_network(target)
             result = scan_res.get("result", {})
             if result.get("status") == "success":
+                if result.get("notice"):
+                    print(f"[!] {result['notice']}")
                 print_hosts_table(result.get("hosts", []))
             else:
-                print(f"[-] Scan error: {result.get('msg')}")
+                print(f"[-] Scan error: {result.get('msg') or scan_res.get('msg')}")
 
         elif choice == "2":
             ip = input("Enter target IP to cut: ").strip()
             mac = input("Enter target MAC (or leave blank to auto-resolve): ").strip()
             if not mac:
-                # Find in scan
-                gw = client.get_gateway().get("gw", {})
+                gw_res = client.get_gateway()
+                gw = gw_res.get("gw", {})
                 target = gw.get("network_cidr") or gw.get("ip")
+                if not target:
+                    print("[-] Could not determine network to auto-resolve MAC.")
+                    continue
                 scan_res = client.scan_network(target)
                 hosts = scan_res.get("result", {}).get("hosts", [])
                 match = next((h for h in hosts if h["ip"] == ip), None)
@@ -100,11 +112,12 @@ def interactive_menu(client: TuxCutApiClient):
                 print(f"[-] Failed: {res.get('msg')}")
 
         elif choice == "4":
-            gw = client.get_gateway().get("gw", {})
+            gw_res = client.get_gateway()
+            gw = gw_res.get("gw", {})
             if not gw.get("ip") or not gw.get("mac"):
-                print("[-] Gateway IP/MAC not detected.")
+                print(f"[-] Gateway IP/MAC not detected: {gw_res.get('msg', '')}")
                 continue
-            res = client.enable_protection(gw["ip"], gw["mac"])
+            res = client.enable_protection(gw["ip"], gw["mac"], iface=gw.get("iface"))
             print(f"[*] Result: {res.get('msg')}")
 
         elif choice == "5":
@@ -131,8 +144,12 @@ def interactive_menu(client: TuxCutApiClient):
                 print(f"[*] Result: {res}")
 
             elif act == "2":
-                dl = int(input("Download limit in kbps (e.g. 5000): ").strip())
-                ul = int(input("Upload limit in kbps (e.g. 1000): ").strip())
+                try:
+                    dl = int(input("Download limit in kbps (e.g. 5000): ").strip())
+                    ul = int(input("Upload limit in kbps (e.g. 1000): ").strip())
+                except ValueError:
+                    print("[-] Invalid numeric bandwidth rate.")
+                    continue
                 res = client.apply_traffic_shaping(iface, dl, ul)
                 print(f"[*] Result: {res}")
 
@@ -141,12 +158,19 @@ def interactive_menu(client: TuxCutApiClient):
                 print(f"[*] Result: {res}")
 
             elif act == "4":
-                dl = int(input("Download limit in kbps: ").strip())
-                ul = int(input("Upload limit in kbps: ").strip())
+                try:
+                    dl = int(input("Download limit in kbps: ").strip())
+                    ul = int(input("Upload limit in kbps: ").strip())
+                except ValueError:
+                    print("[-] Invalid numeric bandwidth rate.")
+                    continue
                 res = client.apply_traffic_shaping(iface, dl, ul, dry_run=True)
-                print("Command Sequence:")
-                for c in res.get("commands", []):
-                    print(f"  $ {c}")
+                if res.get("status") == "success":
+                    print("Command Sequence:")
+                    for c in res.get("commands", []):
+                        print(f"  $ {c}")
+                else:
+                    print(f"[-] Preview error: {res.get('msg')}")
 
         elif choice == "7":
             gw = client.get_gateway().get("gw", {})
@@ -166,23 +190,41 @@ def interactive_menu(client: TuxCutApiClient):
 
 def main():
     parser = argparse.ArgumentParser(description="TuxCut CLI Client")
+    parser.add_argument("--host", type=str, default="127.0.0.1", help="Daemon host (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8013, help="Daemon port (default: 8013)")
     parser.add_argument("--scan", action="store_true", help="Scan local network and display live hosts")
+    parser.add_argument("--interfaces", action="store_true", help="List detected network interfaces")
+    parser.add_argument("--victims", action="store_true", help="List currently isolated (cut) hosts")
     parser.add_argument("--cut", type=str, metavar="IP", help="Cut LAN connection for target IP")
+    parser.add_argument("--mac", type=str, default=None, help="Target MAC address (optional for --cut)")
     parser.add_argument("--resume", type=str, metavar="IP", help="Resume LAN connection for target IP")
     parser.add_argument("--protect", action="store_true", help="Enable scoped ARP protection")
     parser.add_argument("--unprotect", action="store_true", help="Disable ARP protection")
+    parser.add_argument("--change-mac", nargs="?", const="__auto__", metavar="IFACE", help="Randomize MAC address on interface")
+    parser.add_argument("--revert-mac", nargs="?", const="__auto__", metavar="IFACE", help="Revert randomized MAC addresses")
+    parser.add_argument("--bandwidth", nargs=2, type=int, metavar=("DL_KBPS", "UL_KBPS"), help="Apply bandwidth limit (kbps)")
+    parser.add_argument("--bandwidth-clear", action="store_true", help="Clear traffic shaping rules")
+    parser.add_argument("--iface", type=str, default=None, help="Interface override for bandwidth/MAC actions")
     parser.add_argument("--status", action="store_true", help="Query daemon status")
     parser.add_argument("--recover", action="store_true", help="Trigger emergency state recovery")
     args = parser.parse_args()
 
-    client = TuxCutApiClient()
+    client = TuxCutApiClient(base_url=f"http://{args.host}:{args.port}")
     if not client.is_server_running():
         print("[-] TuxCut daemon is not running.")
-        print("    Start it with: sudo python3 server/tuxcutd.py")
+        print("    Start it with: sudo systemctl start tuxcutd  (or: sudo python3 server/tuxcutd.py)")
         sys.exit(1)
 
     if args.status:
         print(json.dumps(client.get_status(), indent=2))
+        sys.exit(0)
+
+    if args.interfaces:
+        print(json.dumps(client.list_interfaces(), indent=2))
+        sys.exit(0)
+
+    if args.victims:
+        print(json.dumps(client.list_victims(), indent=2))
         sys.exit(0)
 
     if args.recover:
@@ -190,32 +232,92 @@ def main():
         sys.exit(0)
 
     if args.protect:
-        gw = client.get_gateway().get("gw", {})
-        print(client.enable_protection(gw.get("ip"), gw.get("mac")))
+        gw_res = client.get_gateway()
+        gw = gw_res.get("gw", {})
+        if not gw.get("ip") or not gw.get("mac"):
+            print(f"[-] Gateway IP/MAC not detected: {gw_res.get('msg', '')}")
+            sys.exit(1)
+        print(json.dumps(client.enable_protection(gw.get("ip"), gw.get("mac"), iface=gw.get("iface")), indent=2))
         sys.exit(0)
 
     if args.unprotect:
-        print(client.disable_protection())
+        print(json.dumps(client.disable_protection(), indent=2))
+        sys.exit(0)
+
+    if args.change_mac is not None:
+        iface = args.iface or (None if args.change_mac == "__auto__" else args.change_mac)
+        if not iface:
+            iface = client.get_gateway().get("gw", {}).get("iface")
+        if not iface:
+            print("[-] Could not determine network interface. Pass --iface <name>.")
+            sys.exit(1)
+        print(json.dumps(client.change_mac(iface), indent=2))
+        sys.exit(0)
+
+    if args.revert_mac is not None:
+        iface = args.iface or (None if args.revert_mac == "__auto__" else args.revert_mac) or "all"
+        print(json.dumps(client.revert_mac(iface), indent=2))
+        sys.exit(0)
+
+    if args.bandwidth:
+        iface = args.iface or client.get_gateway().get("gw", {}).get("iface")
+        if not iface:
+            print("[-] Could not determine network interface. Pass --iface <name>.")
+            sys.exit(1)
+        print(json.dumps(client.apply_traffic_shaping(iface, args.bandwidth[0], args.bandwidth[1]), indent=2))
+        sys.exit(0)
+
+    if args.bandwidth_clear:
+        iface = args.iface or client.get_gateway().get("gw", {}).get("iface")
+        if not iface:
+            print("[-] Could not determine network interface. Pass --iface <name>.")
+            sys.exit(1)
+        print(json.dumps(client.clear_traffic_shaping(iface), indent=2))
         sys.exit(0)
 
     if args.cut:
-        # resolve MAC
-        gw = client.get_gateway().get("gw", {})
-        scan_res = client.scan_network(gw.get("network_cidr") or gw.get("ip"))
-        hosts = scan_res.get("result", {}).get("hosts", [])
-        match = next((h for h in hosts if h["ip"] == args.cut), None)
-        mac = match["mac"] if match else ""
-        print(client.cut_victim({"ip": args.cut, "mac": mac, "hostname": ""}))
-        sys.exit(0)
+        mac = args.mac
+        if not mac:
+            gw_res = client.get_gateway()
+            gw = gw_res.get("gw", {})
+            target = gw.get("network_cidr") or gw.get("ip")
+            if not target:
+                print(f"[-] Could not determine local network: {gw_res.get('msg', '')}")
+                sys.exit(1)
+            scan_res = client.scan_network(target)
+            hosts = scan_res.get("result", {}).get("hosts", [])
+            match = next((h for h in hosts if h["ip"] == args.cut), None)
+            if not match:
+                print(f"[-] Could not resolve MAC for {args.cut}. Provide --mac <MAC>.")
+                sys.exit(1)
+            mac = match["mac"]
+        res = client.cut_victim({"ip": args.cut, "mac": mac, "hostname": ""})
+        print(json.dumps(res, indent=2))
+        sys.exit(0 if res.get("status") == "success" else 1)
 
     if args.resume:
-        print(client.resume_victim({"ip": args.resume}))
-        sys.exit(0)
+        res = client.resume_victim({"ip": args.resume})
+        print(json.dumps(res, indent=2))
+        sys.exit(0 if res.get("status") == "success" else 1)
 
     if args.scan:
-        gw = client.get_gateway().get("gw", {})
-        scan_res = client.scan_network(gw.get("network_cidr") or gw.get("ip"))
-        print_hosts_table(scan_res.get("result", {}).get("hosts", []))
+        gw_res = client.get_gateway()
+        if gw_res.get("status") != "success":
+            print(f"[-] {gw_res.get('msg', 'Could not determine gateway')}")
+            sys.exit(1)
+        gw = gw_res.get("gw", {})
+        target = gw.get("network_cidr") or gw.get("ip")
+        if not target:
+            print("[-] No target subnet available for scan.")
+            sys.exit(1)
+        scan_res = client.scan_network(target)
+        result = scan_res.get("result", {})
+        if result.get("status") != "success":
+            print(f"[-] Scan error: {result.get('msg') or scan_res.get('msg')}")
+            sys.exit(1)
+        if result.get("notice"):
+            print(f"[!] {result['notice']}")
+        print_hosts_table(result.get("hosts", []))
         sys.exit(0)
 
     # If no flags passed, launch interactive menu

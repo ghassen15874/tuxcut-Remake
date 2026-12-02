@@ -15,7 +15,7 @@ if server_dir not in sys.path:
 from security import (
     is_valid_ip, is_valid_mac, is_valid_iface, is_valid_cidr,
     get_or_create_auth_token, verify_auth_token,
-    verify_request_host, verify_request_origin
+    verify_request_host, verify_request_origin, register_allowed_port
 )
 
 
@@ -124,3 +124,36 @@ def test_origin_header_verification():
     # Malicious web origins
     assert verify_request_origin("http://malicious-website.com") is False
     assert verify_request_origin("https://evil.org") is False
+
+
+def test_register_allowed_port():
+    register_allowed_port(9099)
+    assert verify_request_host("127.0.0.1:9099") is True
+    assert verify_request_origin("http://127.0.0.1:9099") is True
+
+
+def test_client_token_discovery_skips_permission_denied(monkeypatch, tmp_path):
+    client_dir = str(Path(__file__).resolve().parent.parent / "client")
+    if client_dir not in sys.path:
+        sys.path.insert(0, client_dir)
+    from api_client import TuxCutApiClient
+
+    home_dir = tmp_path / "home"
+    tux_dir = home_dir / ".tuxcut"
+    tux_dir.mkdir(parents=True)
+    token_file = tux_dir / "auth_token"
+    token_file.write_text("fallback_secret_token_1234567890abcdef1234567890\n", encoding="utf-8")
+
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.delenv("TUXCUT_AUTH_TOKEN", raising=False)
+
+    orig_exists = Path.exists
+
+    def fake_exists(self):
+        if str(self).startswith("/run/tuxcut") or str(self).startswith("/var/run/tuxcut"):
+            raise PermissionError(13, "Permission denied", str(self))
+        return orig_exists(self)
+
+    monkeypatch.setattr(Path, "exists", fake_exists)
+    client = TuxCutApiClient()
+    assert client.token == "fallback_secret_token_1234567890abcdef1234567890"

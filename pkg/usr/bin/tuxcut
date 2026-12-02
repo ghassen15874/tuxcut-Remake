@@ -1,2 +1,2 @@
 #!/bin/bash
-/opt/tuxcut/tuxcut
+exec /usr/bin/python3 /opt/tuxcut/client/tuxcut.py "$@"

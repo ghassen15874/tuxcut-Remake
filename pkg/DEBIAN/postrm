@@ -1,0 +1,19 @@
+#!/bin/bash
+set -e
+
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+
+if [ "$1" = "purge" ]; then
+    rm -rf /var/log/tuxcut /run/tuxcut
+    if getent group tuxcut >/dev/null 2>&1; then
+        groupdel tuxcut >/dev/null 2>&1 || true
+    fi
+fi
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+fi
+
+exit 0

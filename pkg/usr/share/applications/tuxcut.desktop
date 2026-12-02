@@ -1,11 +1,10 @@
 [Desktop Entry]
 Name=TuxCut
-Version=6.0
+Version=6.1
 Exec=/usr/bin/tuxcut
-Comment=
-Icon=tuxcut.png
+Comment=LAN protection, ARP defense, and bandwidth management
+Icon=tuxcut
 Type=Application
 Terminal=false
 StartupNotify=true
-Encoding=UTF-8
 Categories=Utility;Security;Network;

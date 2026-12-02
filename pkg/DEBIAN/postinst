@@ -1,0 +1,57 @@
+#!/bin/bash
+set -e
+
+# 1. Ensure dedicated system group exists for unprivileged GUI/CLI access to /run/tuxcut/auth_token
+if ! getent group tuxcut >/dev/null 2>&1; then
+    groupadd --system tuxcut || true
+fi
+
+# 2. Add SUDO_USER and interactive local users (UID >= 1000) to the tuxcut group
+if [ -n "${SUDO_USER:-}" ] && id "${SUDO_USER}" >/dev/null 2>&1; then
+    usermod -aG tuxcut "${SUDO_USER}" || true
+fi
+
+while IFS=: read -r username _ uid _ _ _ shell; do
+    if [ "${uid}" -ge 1000 ] && [ "${uid}" -lt 65534 ]; then
+        case "${shell}" in
+            */bash|*/zsh|*/sh|*/fish|*/dash)
+                usermod -aG tuxcut "${username}" || true
+                ;;
+        esac
+    fi
+done < /etc/passwd
+
+# 3. Prepare runtime and log directories
+mkdir -p /var/log/tuxcut /run/tuxcut
+chown root:tuxcut /var/log/tuxcut /run/tuxcut
+chmod 0750 /var/log/tuxcut /run/tuxcut
+
+# 4. Enable and start tuxcutd systemd service so it auto-runs now and on every boot
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+    systemctl enable tuxcutd.service || true
+    systemctl restart tuxcutd.service || systemctl start tuxcutd.service || true
+
+    # Wait briefly for auth_token and mirror to SUDO_USER for immediate same-session use
+    if [ -n "${SUDO_USER:-}" ] && id "${SUDO_USER}" >/dev/null 2>&1; then
+        for _ in 1 2 3 4 5 6; do
+            [ -f /run/tuxcut/auth_token ] && break
+            sleep 0.5
+        done
+        if [ -f /run/tuxcut/auth_token ]; then
+            USER_HOME="$(getent passwd "${SUDO_USER}" | cut -d: -f6)"
+            if [ -n "${USER_HOME}" ] && [ -d "${USER_HOME}" ]; then
+                mkdir -p "${USER_HOME}/.tuxcut"
+                install -m 0600 -o "${SUDO_USER}" -g "$(id -gn "${SUDO_USER}")" /run/tuxcut/auth_token "${USER_HOME}/.tuxcut/auth_token" || true
+                chown "${SUDO_USER}:$(id -gn "${SUDO_USER}")" "${USER_HOME}/.tuxcut" || true
+            fi
+        fi
+    fi
+fi
+
+# 5. Refresh desktop entry database if available
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+fi
+
+exit 0

@@ -10,6 +10,7 @@ import socket
 import logging
 import datetime as dt
 import ipaddress
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Any, List, Optional
 import netifaces
 from scapy.all import arping, sr, ARP
@@ -62,35 +63,91 @@ def get_kernel_arp_cache() -> Dict[str, str]:
                             cache[ip] = mac
         except Exception as e:
             logger.debug("Failed reading /proc/net/arp: %s", e)
+
+    if not cache:
+        try:
+            res = safe_subprocess_run(["ip", "-4", "neigh", "show"], timeout=2)
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    parts = line.split()
+                    if "lladdr" in parts:
+                        ip = parts[0]
+                        idx = parts.index("lladdr")
+                        if idx + 1 < len(parts):
+                            mac = parts[idx + 1]
+                            if is_valid_ip(ip) and is_valid_mac(mac) and mac != "00:00:00:00:00:00":
+                                cache[ip] = mac
+        except Exception as e:
+            logger.debug("Failed reading `ip neigh`: %s", e)
+
     return cache
 
 
 def resolve_hostname(ip: str, timeout_sec: float = 1.0) -> str:
     """
-    Resolve IP to hostname using standard socket gethostbyaddr with a strict timeout.
+    Resolve IP to hostname using socket.gethostbyaddr without mutating global socket timeout.
     """
     if not is_valid_ip(ip):
         return ""
-    orig_timeout = socket.getdefaulttimeout()
     try:
-        socket.setdefaulttimeout(timeout_sec)
-        host, _, _ = socket.gethostbyaddr(ip)
-        return host
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(socket.gethostbyaddr, ip)
+            host, _, _ = fut.result(timeout=timeout_sec)
+            return host
     except Exception:
-        pass
-    finally:
-        socket.setdefaulttimeout(orig_timeout)
+        return ""
 
-    # Fallback to nslookup
-    try:
-        res = safe_subprocess_run(["nslookup", ip], timeout=2)
-        if res.returncode == 0:
-            for line in res.stdout.splitlines():
-                if "name = " in line:
-                    return line.split(" ")[-1].strip(".\n")
-    except Exception:
-        pass
-    return ""
+
+def resolve_hostnames_batch(ips: List[str], timeout_sec: float = 1.0) -> Dict[str, str]:
+    """Resolve multiple IPs to hostnames concurrently without blocking the scan."""
+    if not ips:
+        return {}
+    results: Dict[str, str] = {}
+    workers = min(16, len(ips))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        future_map = {ip: pool.submit(socket.gethostbyaddr, ip) for ip in ips if is_valid_ip(ip)}
+        deadline = time.monotonic() + max(0.5, timeout_sec * 2)
+        for ip, fut in future_map.items():
+            remaining = max(0.05, deadline - time.monotonic())
+            try:
+                host, _, _ = fut.result(timeout=remaining)
+                results[ip] = host
+            except Exception:
+                results[ip] = ""
+    return results
+
+
+def list_network_interfaces() -> List[Dict[str, Any]]:
+    """List non-loopback network interfaces with IPv4, MAC, and CIDR details."""
+    interfaces = []
+    for iface in netifaces.interfaces():
+        if not is_valid_iface(iface, check_system=False, allow_loopback=False):
+            continue
+        try:
+            addrs = netifaces.ifaddresses(iface)
+            inet_list = addrs.get(netifaces.AF_INET, [])
+            link_list = addrs.get(netifaces.AF_LINK, [])
+            ip_addr = inet_list[0].get("addr", "") if inet_list else ""
+            mac_addr = link_list[0].get("addr", "") if link_list else ""
+            net = get_interface_network(iface)
+            interfaces.append({
+                "iface": iface,
+                "ip": ip_addr,
+                "mac": mac_addr,
+                "network_cidr": str(net) if net else "",
+            })
+        except Exception:
+            continue
+    return interfaces
+
+
+def find_interface_for_network(network: ipaddress.IPv4Network) -> Optional[str]:
+    """Find the local interface whose subnet overlaps the target network."""
+    for iface in netifaces.interfaces():
+        net = get_interface_network(iface)
+        if net and net.overlaps(network):
+            return iface
+    return None
 
 
 def get_default_gateway() -> Dict[str, Any]:
@@ -133,7 +190,7 @@ def get_default_gateway() -> Dict[str, Any]:
 
                 try:
                     # Query router using our real IP (routers reject 8.8.8.8)
-                    ans, _ = sr(ARP(op=ARP.who_has, psrc=my_ip, pdst=gw_ip), timeout=2, verbose=False)
+                    ans, _ = sr(ARP(op=ARP.who_has, psrc=my_ip, pdst=gw_ip), iface=gw_iface, timeout=2, verbose=False)
                     for sent, received in ans:
                         if received.psrc == gw_ip and is_valid_mac(received.hwsrc):
                             gw_info["mac"] = received.hwsrc
@@ -151,7 +208,7 @@ def get_default_gateway() -> Dict[str, Any]:
     return gw_info
 
 
-def scan_network(target_cidr: str, timeout: int = 2) -> Dict[str, Any]:
+def scan_network(target_cidr: str, timeout: int = 2, iface: Optional[str] = None) -> Dict[str, Any]:
     """
     Scan the specified CIDR network using ARP without exceeding bounded limits.
     Returns an inventory of discovered hosts with timestamps and metadata.
@@ -166,27 +223,35 @@ def scan_network(target_cidr: str, timeout: int = 2) -> Dict[str, Any]:
             "msg": f"Network {target_cidr} contains {network.num_addresses} addresses, exceeding safety limit of {MAX_SCAN_HOSTS}. Please specify a smaller subnet (e.g. /24 or /25).",
         }
 
-    logger.info("Starting ARP scan on %s (total hosts: %d)", target_cidr, network.num_addresses)
+    scan_iface = iface or find_interface_for_network(network)
+    logger.info("Starting ARP scan on %s (iface=%s, total hosts: %d)", target_cidr, scan_iface or "default", network.num_addresses)
     hosts: List[Dict[str, Any]] = []
     seen_ips = set()
     scan_timestamp = dt.datetime.now(dt.timezone.utc).isoformat()
 
     try:
-        ans, unans = arping(str(network), verbose=False, timeout=timeout)
+        arping_kwargs: Dict[str, Any] = {"verbose": False, "timeout": timeout}
+        if scan_iface:
+            arping_kwargs["iface"] = scan_iface
+        ans, unans = arping(str(network), **arping_kwargs)
+        discovered_pairs = []
         for _, received in ans:
             ip = received.psrc
             mac = received.hwsrc
             if ip not in seen_ips and is_valid_ip(ip) and is_valid_mac(mac):
                 seen_ips.add(ip)
-                hostname = resolve_hostname(ip, timeout_sec=0.5)
-                hosts.append({
-                    "ip": ip,
-                    "mac": mac,
-                    "hostname": hostname,
-                    "status": "online",
-                    "confidence": "high",
-                    "last_seen": scan_timestamp,
-                })
+                discovered_pairs.append((ip, mac))
+
+        hostnames = resolve_hostnames_batch([ip for ip, _ in discovered_pairs], timeout_sec=0.8)
+        for ip, mac in discovered_pairs:
+            hosts.append({
+                "ip": ip,
+                "mac": mac,
+                "hostname": hostnames.get(ip, ""),
+                "status": "online",
+                "confidence": "high",
+                "last_seen": scan_timestamp,
+            })
 
         # Sort hosts naturally by IP address
         hosts.sort(key=lambda h: ipaddress.IPv4Address(h["ip"]))
@@ -205,20 +270,25 @@ def scan_network(target_cidr: str, timeout: int = 2) -> Dict[str, Any]:
         if "Operation not permitted" in err_msg or "Permission denied" in err_msg or isinstance(e, PermissionError):
             logger.warning("Raw ARP socket not permitted (daemon running as non-root). Falling back to kernel ARP cache.")
             arp_cache = get_kernel_arp_cache()
+            matched_ips = []
             for ip, mac in arp_cache.items():
                 try:
                     if ipaddress.IPv4Address(ip) in network and ip not in seen_ips:
                         seen_ips.add(ip)
-                        hosts.append({
-                            "ip": ip,
-                            "mac": mac,
-                            "hostname": resolve_hostname(ip, timeout_sec=0.5),
-                            "status": "online",
-                            "confidence": "medium (kernel cache)",
-                            "last_seen": scan_timestamp,
-                        })
+                        matched_ips.append((ip, mac))
                 except ValueError:
                     continue
+
+            hostnames = resolve_hostnames_batch([ip for ip, _ in matched_ips], timeout_sec=0.8)
+            for ip, mac in matched_ips:
+                hosts.append({
+                    "ip": ip,
+                    "mac": mac,
+                    "hostname": hostnames.get(ip, ""),
+                    "status": "online",
+                    "confidence": "medium (kernel cache)",
+                    "last_seen": scan_timestamp,
+                })
 
             hosts.sort(key=lambda h: ipaddress.IPv4Address(h["ip"]))
             if hosts:
@@ -232,7 +302,7 @@ def scan_network(target_cidr: str, timeout: int = 2) -> Dict[str, Any]:
                 }
             return {
                 "status": "error",
-                "msg": "Active ARP packet scanning requires root privileges. Please start the daemon as root: 'sudo python3 server/tuxcutd.py' (or 'sudo systemctl start tuxcutd')."
+                "msg": "Active ARP packet scanning requires root privileges. Please start the daemon as root: 'sudo systemctl start tuxcutd' or 'sudo python3 server/tuxcutd.py'."
             }
 
         logger.error("Network scan error on %s: %s", target_cidr, e, exc_info=True)

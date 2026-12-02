@@ -73,3 +73,14 @@ def test_dry_run_mode(monkeypatch):
     assert res["upload_kbps"] == 1000
     assert "commands" in res
     assert len(res["commands"]) > 0
+
+
+def test_missing_backends_error(monkeypatch):
+    shaper = TrafficShaper()
+    shaper.wondershaper_bin = None
+    shaper.tc_bin = None
+    monkeypatch.setattr("traffic_shaper.is_valid_iface", lambda iface: True)
+
+    res = shaper.apply_shaping("eth0", 5000, 1000, dry_run=False)
+    assert res["status"] == "error"
+    assert "No traffic shaping backend available" in res["msg"]

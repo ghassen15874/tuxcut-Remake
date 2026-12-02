@@ -69,3 +69,12 @@ def test_idempotent_restore_on_empty_state(tmp_path):
     # Running it again must be completely safe (idempotent)
     report2 = mgr.restore_all()
     assert report2["ip_forward"]["status"] == "skipped"
+    assert mgr.has_dirty_state() is False
+
+
+def test_dirty_state_detection(tmp_path):
+    state_file = tmp_path / "dirty_state.json"
+    mgr = NetworkStateManager(state_file=state_file)
+    assert mgr.has_dirty_state() is False
+    mgr.add_victim({"ip": "192.168.1.99", "mac": "AA:BB:CC:DD:EE:FF"})
+    assert mgr.has_dirty_state() is True

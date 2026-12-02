@@ -58,7 +58,7 @@ class BandwidthDialog(wx.Dialog if wx else object):
 
         # 1. Interface
         lbl_iface = wx.StaticText(self, label="Network Interface:")
-        self.txt_iface = wx.TextCtrl(self, value=self.current_iface)
+        self.txt_iface = wx.ComboBox(self, value=self.current_iface, choices=[self.current_iface] if self.current_iface else [], style=wx.CB_DROPDOWN)
         fgs.Add(lbl_iface, 0, wx.ALIGN_CENTER_VERTICAL)
         fgs.Add(self.txt_iface, 1, wx.EXPAND)
 
@@ -133,9 +133,24 @@ class BandwidthDialog(wx.Dialog if wx else object):
         self.txt_feedback.AppendText(f"{msg}\n")
 
     def refresh_status(self):
+        iface_val = self.txt_iface.GetValue().strip()
+
         def _fetch():
             try:
-                res = self.api.get_traffic_status(self.txt_iface.GetValue().strip())
+                ifaces_res = self.api.list_interfaces()
+                if ifaces_res.get("status") == "success":
+                    iface_names = [i.get("iface") for i in ifaces_res.get("interfaces", []) if i.get("iface")]
+                    if iface_names:
+                        def _populate_ifaces():
+                            cur = self.txt_iface.GetValue().strip()
+                            self.txt_iface.SetItems(iface_names)
+                            if cur:
+                                self.txt_iface.SetValue(cur)
+                            elif iface_names:
+                                self.txt_iface.SetValue(iface_names[0])
+                        wx.CallAfter(_populate_ifaces)
+
+                res = self.api.get_traffic_status(iface_val)
                 if res.get("status") == "success":
                     data = res.get("data", {})
                     backend_info = data.get("backend_info", {})
@@ -163,6 +178,10 @@ class BandwidthDialog(wx.Dialog if wx else object):
             wx.MessageBox("Download and upload limits must be valid integer numbers.", "Validation Error", wx.ICON_ERROR)
             return
 
+        if dl == 0 and ul == 0:
+            self.on_clear(event)
+            return
+
         self.append_log(f"Applying limits on {iface}: Down {dl} kbps, Up {ul} kbps...")
 
         def _do_apply():
@@ -172,7 +191,7 @@ class BandwidthDialog(wx.Dialog if wx else object):
                     wx.CallAfter(self.append_log, f"[+] Success: Traffic limits successfully applied via {res.get('backend')}")
                 else:
                     wx.CallAfter(self.append_log, f"[-] Error: {res.get('msg')}")
-                self.refresh_status()
+                wx.CallAfter(self.refresh_status)
             except Exception as e:
                 wx.CallAfter(self.append_log, f"[-] Request failed: {e}")
 
@@ -185,6 +204,13 @@ class BandwidthDialog(wx.Dialog if wx else object):
             ul = int(self.txt_ul.GetValue().strip())
         except ValueError:
             wx.MessageBox("Download and upload limits must be valid numbers.", "Validation Error", wx.ICON_ERROR)
+            return
+
+        if dl == 0 and ul == 0:
+            self.append_log("--- Dry Run Command Sequence (Clear Shaping) ---")
+            self.append_log(f"$ tc qdisc del dev {iface} root")
+            self.append_log(f"$ tc qdisc del dev {iface} ingress")
+            self.append_log("--- End of Dry Run ---")
             return
 
         self.append_log(f"Generating preview commands for {iface}...")
@@ -218,7 +244,7 @@ class BandwidthDialog(wx.Dialog if wx else object):
                     wx.CallAfter(self.append_log, f"[+] Traffic limits cleared from {iface}")
                 else:
                     wx.CallAfter(self.append_log, f"[-] Error: {res.get('msg')}")
-                self.refresh_status()
+                wx.CallAfter(self.refresh_status)
             except Exception as e:
                 wx.CallAfter(self.append_log, f"[-] Request failed: {e}")
 

@@ -65,7 +65,26 @@ sudo apt install -y python3 python3-pip arptables iproute2 dnsutils
 sudo apt install -y python3-wxgtk4.0
 ```
 
-### Setup Virtual Environment
+### Building & Installing the `.deb` Package (Auto-Run on Any Debian/Ubuntu/Kali PC)
+
+Build a portable `.deb` package that automatically installs dependencies, configures the `tuxcut` group for unprivileged GUI/CLI access, enables `tuxcutd.service` on boot, and starts the daemon immediately:
+
+```bash
+# 1. Build the .deb package
+./build.sh
+
+# 2. Install on any Debian, Ubuntu, or Kali PC
+sudo apt install ./tuxcut_6.1.0_all.deb
+```
+
+After installation:
+- The `tuxcutd` service is **enabled and running automatically** (`systemctl status tuxcutd`).
+- Launch the desktop GUI (with automatic CLI fallback if headless) from your application menu or by running `tuxcut`.
+- Launch the interactive CLI directly with `tuxcut-cli` (or `tuxcut --cli`).
+
+---
+
+### Setup Virtual Environment (Development)
 
 ```bash
 # 1. Create and activate virtual environment

@@ -7,6 +7,7 @@ otherwise provides helpful installation hints and automatically falls back to th
 
 import sys
 import os
+import signal
 
 try:
     from setproctitle import setproctitle
@@ -26,8 +27,13 @@ def main():
         return
 
     # Check for CLI flags passed directly
-    cli_flags = {"--scan", "--cut", "--resume", "--protect", "--unprotect", "--status", "--recover"}
-    if any(arg in cli_flags for arg in sys.argv):
+    cli_flags = {
+        "--scan", "--cut", "--resume", "--protect", "--unprotect",
+        "--status", "--recover", "--interfaces", "--victims",
+        "--change-mac", "--revert-mac", "--bandwidth", "--bandwidth-clear",
+        "--help", "-h",
+    }
+    if any(arg in cli_flags for arg in sys.argv[1:]):
         from cli import main as cli_main
         cli_main()
         return
@@ -47,8 +53,29 @@ def main():
 
         app = wx.App(redirect=False)
         frame = MainFrameView(None)
-        frame.Show()
-        app.MainLoop()
+
+        sigint_received = {"flag": False}
+
+        def _handle_sigint(sig, _frame):
+            if sigint_received["flag"]:
+                os._exit(0)
+            sigint_received["flag"] = True
+            try:
+                wx.CallAfter(frame.Close)
+            except Exception:
+                sys.exit(0)
+
+        signal.signal(signal.SIGINT, _handle_sigint)
+
+        # Keep Python signal checks responsive while GTK MainLoop is idle
+        sig_timer = wx.Timer()
+        sig_timer.Bind(wx.EVT_TIMER, lambda e: None)
+        sig_timer.Start(300)
+
+        if getattr(frame, "_init_ok", False):
+            frame.Show()
+            app.MainLoop()
+        sig_timer.Stop()
 
     except ImportError:
         print("=" * 65)
@@ -62,4 +89,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nExiting TuxCut.")
+        sys.exit(0)

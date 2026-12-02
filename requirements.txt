@@ -5,9 +5,8 @@ netifaces>=0.10.9
 requests>=2.28.0
 setproctitle>=1.2.0
 
-# Optional GUI & Scheduling
+# Optional GUI
 wxPython>=4.1.0; sys_platform == 'linux'
-APScheduler>=3.9.0
 
 # Development & Testing
 pytest>=7.0.0

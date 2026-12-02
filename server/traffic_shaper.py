@@ -46,6 +46,25 @@ class TrafficShaper:
         self.wondershaper_bin = shutil.which("wondershaper")
         self.tc_bin = shutil.which("tc")
         self.active_configurations: Dict[str, Dict[str, Any]] = {}
+        self._wondershaper_modern: Optional[bool] = None
+
+    def _is_modern_wondershaper(self) -> bool:
+        """
+        Detect whether installed wondershaper uses magnific0 flags (`-a iface -d dl -u ul`)
+        or legacy Debian positional syntax (`iface dl ul` / `clear iface`).
+        """
+        if self._wondershaper_modern is not None:
+            return self._wondershaper_modern
+        if not self.wondershaper_bin:
+            self._wondershaper_modern = False
+            return False
+        try:
+            res = sp.run([self.wondershaper_bin, "-h"], capture_output=True, text=True, timeout=2)
+            output = (res.stdout or "") + (res.stderr or "")
+            self._wondershaper_modern = "-a " in output and "-d " in output
+        except Exception:
+            self._wondershaper_modern = False
+        return self._wondershaper_modern
 
     def get_backend_info(self) -> Dict[str, Any]:
         """Detect and return available traffic control backend information."""
@@ -111,9 +130,12 @@ class TrafficShaper:
         """
         commands: List[List[str]] = []
         if self.wondershaper_bin:
-            # Check wondershaper command style
-            commands.append([self.wondershaper_bin, "-c", "-a", iface])
-            commands.append([self.wondershaper_bin, "-a", iface, "-d", str(download_kbps), "-u", str(upload_kbps)])
+            if self._is_modern_wondershaper():
+                commands.append([self.wondershaper_bin, "-c", "-a", iface])
+                commands.append([self.wondershaper_bin, "-a", iface, "-d", str(download_kbps), "-u", str(upload_kbps)])
+            else:
+                commands.append([self.wondershaper_bin, "clear", iface])
+                commands.append([self.wondershaper_bin, iface, str(download_kbps), str(upload_kbps)])
         elif self.tc_bin:
             # Native Linux tc implementation using HTB (egress/upload) and ingress policing (ingress/download)
             burst_dl = max(32, int(download_kbps / 10))
@@ -151,6 +173,11 @@ class TrafficShaper:
             return {"status": "error", "msg": msg}
 
         preview = self.get_preview_commands(iface, dl, ul)
+        if not preview:
+            return {
+                "status": "error",
+                "msg": "No traffic shaping backend available. Install iproute2 (tc) or wondershaper.",
+            }
         if dry_run:
             return {
                 "status": "success",
@@ -161,15 +188,12 @@ class TrafficShaper:
                 "commands": [" ".join(c) for c in preview],
             }
 
-        # Check existing qdiscs to preserve / report
-        existing = self.get_existing_qdiscs(iface)
-
         # Attempt transactional execution
         executed_commands = []
         try:
             for cmd in preview:
                 # Some cleanup commands (like qdisc del) might return error if no qdisc exists; that is fine
-                is_del = "del" in cmd or "-c" in cmd
+                is_del = "del" in cmd or "-c" in cmd or "clear" in cmd
                 res = sp.run(cmd, capture_output=True, text=True, timeout=5)
                 executed_commands.append(" ".join(cmd))
                 if res.returncode != 0 and not is_del:
@@ -212,7 +236,8 @@ class TrafficShaper:
         errors = []
         if self.wondershaper_bin:
             try:
-                sp.run([self.wondershaper_bin, "-c", "-a", iface], capture_output=True, timeout=5)
+                clear_cmd = [self.wondershaper_bin, "-c", "-a", iface] if self._is_modern_wondershaper() else [self.wondershaper_bin, "clear", iface]
+                sp.run(clear_cmd, capture_output=True, timeout=5)
             except Exception as e:
                 errors.append(str(e))
         if self.tc_bin:
@@ -238,7 +263,9 @@ class TrafficShaper:
         if iface:
             config = self.active_configurations.get(iface)
             qdiscs = self.get_existing_qdiscs(iface)
-            is_active = config is not None or any("htb" in q or "tbf" in q for q in qdiscs)
+            is_active = config is not None or any(
+                any(k in q for k in ("htb", "tbf", "ingress", "cbq")) for q in qdiscs
+            )
             return {
                 "interface": iface,
                 "active": is_active,

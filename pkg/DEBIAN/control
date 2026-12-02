@@ -1,0 +1,13 @@
+Package: tuxcut
+Version: 6.1.0
+Section: net
+Priority: optional
+Architecture: all
+Maintainer: TuxCut Maintainers <tuxcut@localhost>
+Depends: python3 (>= 3.8), python3-bottle, python3-scapy, python3-netifaces, python3-requests, python3-setproctitle, python3-wxgtk4.0, arptables | iptables, iproute2
+Recommends: net-tools, bind9-dnsutils | dnsutils
+Description: TuxCut LAN Protection, Discovery, and Bandwidth Manager
+ TuxCut 6.1 (Upgraded Edition) provides scoped ARP spoofing defense,
+ dynamic LAN host discovery, selective host isolation (cut/resume),
+ traffic shaping via Linux tc / wondershaper, MAC randomization,
+ a headless CLI, and a wxPython GUI backed by a root systemd daemon.

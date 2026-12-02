@@ -174,3 +174,69 @@ def test_diagnostics_endpoint(setup_api):
     data = json.loads(resp["body"].decode("utf-8"))
     assert data["status"] == "success"
     assert "diagnostics" in data
+
+
+def test_interfaces_and_victims_endpoints(setup_api):
+    app, token = setup_api
+    resp = call_wsgi(
+        app,
+        "GET",
+        "/interfaces",
+        headers={"Host": "127.0.0.1:8013", "X-TuxCut-Token": token}
+    )
+    assert resp["status"].startswith("200")
+    data = json.loads(resp["body"].decode("utf-8"))
+    assert data["status"] == "success"
+    assert isinstance(data["interfaces"], list)
+
+    resp_v = call_wsgi(
+        app,
+        "GET",
+        "/victims",
+        headers={"Host": "127.0.0.1:8013", "X-TuxCut-Token": token}
+    )
+    assert resp_v["status"].startswith("200")
+    data_v = json.loads(resp_v["body"].decode("utf-8"))
+    assert data_v["status"] == "success"
+    assert isinstance(data_v["victims"], list)
+
+
+def test_resume_without_mac_uses_stored_victim(setup_api, monkeypatch):
+    app, token = setup_api
+    unspoofed = []
+    monkeypatch.setattr(tuxcutd, "arp_unspoof", lambda v: unspoofed.append(dict(v)))
+
+    victim = {"ip": "192.168.1.155", "mac": "00:11:22:33:44:66", "hostname": "phone"}
+    call_wsgi(
+        app,
+        "POST",
+        "/cut",
+        headers={"Host": "127.0.0.1:8013", "X-TuxCut-Token": token, "Content-Type": "application/json"},
+        body=json.dumps(victim).encode("utf-8")
+    )
+
+    resp = call_wsgi(
+        app,
+        "POST",
+        "/resume",
+        headers={"Host": "127.0.0.1:8013", "X-TuxCut-Token": token, "Content-Type": "application/json"},
+        body=json.dumps({"ip": "192.168.1.155"}).encode("utf-8")
+    )
+    assert resp["status"].startswith("200")
+    assert json.loads(resp["body"].decode("utf-8"))["status"] == "success"
+    assert len(unspoofed) == 1
+    assert unspoofed[0]["mac"] == "00:11:22:33:44:66"
+
+
+def test_on_server_exit_is_idempotent_and_restores(monkeypatch):
+    calls = {"restore": 0, "stop": 0}
+    monkeypatch.setattr(tuxcutd.scheduler, "stop", lambda timeout=2.0: calls.__setitem__("stop", calls["stop"] + 1) or True)
+    monkeypatch.setattr(tuxcutd.state_mgr, "restore_all", lambda: calls.__setitem__("restore", calls["restore"] + 1) or {})
+
+    tuxcutd.DAEMON_ACTIVE = True
+    tuxcutd.on_server_exit()
+    tuxcutd.on_server_exit()
+
+    assert tuxcutd.DAEMON_ACTIVE is False
+    assert calls["stop"] == 1
+    assert calls["restore"] == 1
